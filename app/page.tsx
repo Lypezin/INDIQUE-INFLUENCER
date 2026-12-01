@@ -830,12 +830,14 @@ function DataCrazyHistory({ onTab }: { onTab: (tab: TabId) => void }) {
 }
 
 function ImportPanel({ overview, refresh }: { overview: AdminOverview; refresh: () => Promise<void> }) {
-  const [preview, setPreview] = useState<ImportPreview<PerformanceImportRow> | null>(null);
+  const [previews, setPreviews] = useState<ImportPreview<PerformanceImportRow>[]>([]);
+  const [activeFileIndex, setActiveFileIndex] = useState(0);
   const [coverage, setCoverage] = useState<PerformanceCoverage | null>(null);
   const [coverageLoading, setCoverageLoading] = useState(true);
   const [coverageError, setCoverageError] = useState("");
   const [duplicate, setDuplicate] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [preparingFile, setPreparingFile] = useState("");
   const [batchId, setBatchId] = useState("");
   const [progress, setProgress] = useState(0);
   const [message, setMessage] = useState("");
@@ -849,6 +851,18 @@ function ImportPanel({ overview, refresh }: { overview: AdminOverview; refresh: 
   const [deleteError, setDeleteError] = useState("");
   const [deleteMessage, setDeleteMessage] = useState("");
   const lastSame = overview.imports.find((item) => item.kind === "performance");
+  const preview = previews[activeFileIndex] ?? null;
+  const totalImportRows = previews.reduce((total, item) => total + item.rows.length, 0);
+  const totalRoutes = previews.reduce((total, item) => total + item.rows.reduce((fileTotal, row) => fileTotal + row.routes, 0), 0);
+  const totalDataRows = previews.reduce((total, item) => total + (item.dataCoverage?.rowCount ?? 0), 0);
+  const sampleRows: { fileName: string; row: PerformanceImportRow; index: number }[] = [];
+  for (const item of previews) {
+    for (const [index, row] of item.rows.entries()) {
+      sampleRows.push({ fileName: item.fileName, row, index });
+      if (sampleRows.length === 5) break;
+    }
+    if (sampleRows.length === 5) break;
+  }
 
   const loadCoverage = useCallback(async () => {
     setCoverageLoading(true);
@@ -860,88 +874,127 @@ function ImportPanel({ overview, refresh }: { overview: AdminOverview; refresh: 
 
   useEffect(() => { void loadCoverage(); }, [loadCoverage, overview.imports]);
 
-  async function chooseFile(event: ChangeEvent<HTMLInputElement>) {
-    const file = event.target.files?.[0];
+  async function chooseFiles(event: ChangeEvent<HTMLInputElement>) {
+    const files = Array.from(event.target.files ?? []);
     event.target.value = "";
-    if (!file) return;
+    if (files.length === 0) return;
+    const completedFiles = activeFileIndex;
     if (batchId) await callAdminApi("import-cancel", { batchId }).catch(() => undefined);
-    setPreview(null); setError(""); setMessage(""); setDuplicate(false); setBatchId(""); setBusy(true);
+    setPreviews([]); setActiveFileIndex(0); setError("");
+    setMessage(completedFiles > 0 ? `${fmtNumber(completedFiles)} arquivo(s) da seleção anterior já foram importados.` : "");
+    setDuplicate(false); setBatchId(""); setBusy(true); setProgress(0);
     try {
-      if (!/\.(csv|xlsx|xls)$/i.test(file.name)) throw new Error("Escolha um arquivo .csv, .xlsx ou .xls.");
-      const parsed = await parsePerformance(file);
-      setPreview(parsed);
-    } catch (cause) { setError(cause instanceof Error ? cause.message : "Não foi possível ler esse arquivo."); }
-    finally { setBusy(false); }
+      const totalBytes = files.reduce((total, file) => total + file.size, 0);
+      if (totalBytes > 250 * 1024 * 1024) throw new Error("A seleção pode ter até 250 MB no total. Divida os arquivos em mais de uma seleção.");
+      const parsedFiles: ImportPreview<PerformanceImportRow>[] = [];
+      for (const [index, file] of files.entries()) {
+        if (!/\.(csv|xlsx|xls)$/i.test(file.name)) throw new Error(`${file.name}: escolha um arquivo .csv, .xlsx ou .xls.`);
+        setPreparingFile(`Conferindo arquivo ${fmtNumber(index + 1)} de ${fmtNumber(files.length)} · ${file.name}`);
+        parsedFiles.push(await parsePerformance(file));
+      }
+      setPreviews(parsedFiles);
+      setMessage("");
+    } catch (cause) { setError(cause instanceof Error ? cause.message : "Não foi possível ler os arquivos selecionados."); }
+    finally { setBusy(false); setPreparingFile(""); }
   }
 
-  async function importFile(allowDuplicate = false) {
-    if (!preview) return;
+  async function importFiles(allowDuplicateIndex: number | null = null) {
+    if (previews.length === 0) return;
     setBusy(true); setError(""); setMessage("");
-    setProgress(0);
+    const startIndex = activeFileIndex;
+    const totalRows = totalImportRows;
+    let completedRows = previews.slice(0, startIndex).reduce((total, item) => total + item.rows.length, 0);
+    let completedFileCount = startIndex;
     let activeBatchId = batchId;
     try {
-      if (!activeBatchId) {
-        const started = await callAdminApi<{ batchId: string; duplicateFile: boolean }>("import-start", {
-          kind: "performance", fileName: preview.fileName, fileHash: preview.fileHash, metrics: preview.metrics,
-          totalRows: preview.rows.length, dataCoverage: preview.dataCoverage,
-        });
-        activeBatchId = started.batchId;
-        setBatchId(activeBatchId);
-        if (started.duplicateFile && !allowDuplicate) {
-          setDuplicate(true); setBusy(false); return;
+      for (let fileIndex = startIndex; fileIndex < previews.length; fileIndex += 1) {
+        const filePreview = previews[fileIndex];
+        setActiveFileIndex(fileIndex);
+        let fileBatchId = fileIndex === startIndex ? activeBatchId : "";
+        if (!fileBatchId) {
+          const started = await callAdminApi<{ batchId: string; duplicateFile: boolean }>("import-start", {
+            kind: "performance", fileName: filePreview.fileName, fileHash: filePreview.fileHash, metrics: filePreview.metrics,
+            totalRows: filePreview.rows.length, dataCoverage: filePreview.dataCoverage,
+          });
+          fileBatchId = started.batchId;
+          activeBatchId = fileBatchId;
+          setBatchId(fileBatchId);
+          if (started.duplicateFile && allowDuplicateIndex !== fileIndex) {
+            setDuplicate(true);
+            return;
+          }
         }
-      }
-      const rows = preview.rows;
-      const encoder = new TextEncoder();
-      for (let offset = 0; offset < rows.length;) {
-        let end = offset;
-        let bytes = 2;
-        while (end < rows.length && end - offset < 300) {
-          const rowBytes = encoder.encode(JSON.stringify(rows[end])).length + 1;
-          if (end > offset && bytes + rowBytes > 180_000) break;
-          if (rowBytes > 180_000) throw new Error("Uma linha é grande demais para importar. Revise o arquivo.");
-          bytes += rowBytes;
-          end += 1;
+        const rows = filePreview.rows;
+        const encoder = new TextEncoder();
+        for (let offset = 0; offset < rows.length;) {
+          let end = offset;
+          let bytes = 2;
+          while (end < rows.length && end - offset < 300) {
+            const rowBytes = encoder.encode(JSON.stringify(rows[end])).length + 1;
+            if (end > offset && bytes + rowBytes > 180_000) break;
+            if (rowBytes > 180_000) throw new Error(`${filePreview.fileName}: uma linha é grande demais para importar. Revise o arquivo.`);
+            bytes += rowBytes;
+            end += 1;
+          }
+          await callAdminApi("import-chunk", {
+            batchId: fileBatchId,
+            rows: rows.slice(offset, end),
+          });
+          offset = end;
+          setProgress(Math.round((completedRows + offset) / totalRows * 100));
         }
-        await callAdminApi("import-chunk", {
-          batchId: activeBatchId,
-          rows: rows.slice(offset, end),
-        });
-        offset = end;
-        setProgress(Math.round(offset / rows.length * 100));
+        await callAdminApi("import-complete", { batchId: fileBatchId });
+        completedRows += rows.length;
+        completedFileCount += 1;
+        activeBatchId = "";
+        setBatchId("");
+        setActiveFileIndex(fileIndex + 1);
       }
-      await callAdminApi("import-complete", { batchId: activeBatchId });
-      setMessage("Corridas adicionadas ao acumulado.");
-      setPreview(null); setDuplicate(false); setBatchId(""); await refresh();
+      setMessage(`${fmtNumber(previews.length)} planilha(s) importada(s): ${fmtNumber(totalImportRows)} entregadores e ${fmtNumber(totalRoutes)} corridas somadas ao acumulado.`);
+      setPreviews([]); setActiveFileIndex(0); setDuplicate(false); setBatchId(""); await refresh();
     } catch (cause) {
-      const message = cause instanceof Error ? cause.message : "A importação não foi concluída.";
-      if (activeBatchId) await callAdminApi("import-fail", { batchId: activeBatchId, errorMessage: message })
+      const detail = cause instanceof Error ? cause.message : "A importação não foi concluída.";
+      const partialPrefix = completedFileCount > 0 ? `${fmtNumber(completedFileCount)} arquivo(s) anterior(es) desta seleção já foram importados. ` : "";
+      const failureMessage = `${partialPrefix}${detail}`;
+      if (activeBatchId) await callAdminApi("import-fail", { batchId: activeBatchId, errorMessage: failureMessage })
         .catch(() => callAdminApi("import-cancel", { batchId: activeBatchId }).catch(() => undefined));
       setBatchId("");
-      setError(message);
+      setError(failureMessage);
     }
     finally { setBusy(false); }
   }
 
   async function updateCoverageOnly() {
-    if (!preview?.dataCoverage) return;
+    if (!previews.some((item) => item.dataCoverage)) return;
     setBusy(true); setError(""); setMessage("");
     try {
       if (batchId) await callAdminApi("import-cancel", { batchId });
       setBatchId("");
-      await callAdminApi("performance-detail-begin", { fileHash: preview.fileHash });
-      const dailyRows = preview.rows.flatMap((row) => row.daily.map((day) => ({ uuid: row.uuid, ...day })));
-      for (let offset = 0; offset < dailyRows.length; offset += 300) {
-        await callAdminApi("performance-detail-chunk", {
-          fileHash: preview.fileHash, rows: dailyRows.slice(offset, offset + 300),
+      const backfills = previews.filter((item) => item.dataCoverage).map((item) => ({
+        preview: item,
+        rows: item.rows.flatMap((row) => row.daily.map((day) => ({ uuid: row.uuid, ...day }))),
+      }));
+      const totalBackfillRows = backfills.reduce((total, item) => total + item.rows.length, 0);
+      let completedBackfillRows = 0;
+      let updatedImports = 0;
+      for (const item of backfills) {
+        setActiveFileIndex(previews.indexOf(item.preview));
+        await callAdminApi("performance-detail-begin", { fileHash: item.preview.fileHash });
+        for (let offset = 0; offset < item.rows.length; offset += 300) {
+          const rows = item.rows.slice(offset, offset + 300);
+          await callAdminApi("performance-detail-chunk", {
+            fileHash: item.preview.fileHash, rows,
+          });
+          setProgress(Math.round((completedBackfillRows + offset + rows.length) / totalBackfillRows * 100));
+        }
+        const result = await callAdminApi<{ updatedImports: number }>("performance-detail-finish", {
+          fileHash: item.preview.fileHash, expectedRows: item.preview.dataCoverage!.rowCount,
         });
-        setProgress(Math.round(Math.min(offset + 300, dailyRows.length) / dailyRows.length * 100));
+        updatedImports += result.updatedImports;
+        completedBackfillRows += item.rows.length;
       }
-      const result = await callAdminApi<{ updatedImports: number }>("performance-detail-finish", {
-        fileHash: preview.fileHash, expectedRows: preview.dataCoverage.rowCount,
-      });
-      setMessage(`Datas de ${fmtNumber(result.updatedImports)} importação(ões) recuperadas sem acrescentar corridas.`);
-      setPreview(null); setDuplicate(false);
+      setMessage(`Datas de ${fmtNumber(updatedImports)} importação(ões) recuperadas sem acrescentar corridas.`);
+      setPreviews([]); setActiveFileIndex(0); setDuplicate(false);
       await refresh();
       await loadCoverage();
     } catch (cause) {
@@ -981,9 +1034,35 @@ function ImportPanel({ overview, refresh }: { overview: AdminOverview; refresh: 
   }
 
   return <div><PerformanceCoveragePanel coverage={coverage} loading={coverageLoading} error={coverageError} onRetry={() => void loadCoverage()}/><section className="mb-4 portal-panel p-5 sm:p-6"><h2 className="text-base font-bold text-heading">Excluir corridas por data dos dados</h2><p className="mt-1 text-sm text-muted-foreground">Use as datas da coluna A da Performance. A exclusão remove apenas corridas do intervalo escolhido; a lista de indicados permanece.</p><div className="mt-4 grid gap-3 sm:grid-cols-3"><label className="text-xs font-semibold text-muted-foreground">De<input type="date" value={deleteFrom} max={todayInBrasilia()} onChange={(event) => { setDeleteFrom(event.target.value); setDeletePreview(null); }} className="mt-1 block h-11 w-full rounded-lg border border-border bg-background px-3 text-sm text-heading"/></label><label className="text-xs font-semibold text-muted-foreground">Até<input type="date" value={deleteTo} max={todayInBrasilia()} onChange={(event) => { setDeleteTo(event.target.value); setDeletePreview(null); }} className="mt-1 block h-11 w-full rounded-lg border border-border bg-background px-3 text-sm text-heading"/></label><label className="text-xs font-semibold text-muted-foreground">Cidade / praça<select value={deleteCity} onChange={(event) => { setDeleteCity(event.target.value); setDeletePreview(null); }} className="mt-1 block h-11 w-full rounded-lg border border-border bg-background px-3 text-sm text-heading"><option value="">Todas as cidades</option>{coverage?.cities.map((item) => <option key={item.city} value={item.city}>{repairTextEncoding(item.city)}</option>)}</select></label></div><button type="button" disabled={deleteBusy} onClick={() => void previewDeletion()} className="mt-4 h-11 rounded-lg border border-border px-4 text-sm font-bold text-heading disabled:opacity-50">Conferir o que será excluído</button>{deleteError && <p role="alert" className="mt-3 rounded-lg bg-status-danger-surface p-3 text-sm text-status-danger">{deleteError}</p>}{deleteMessage && <p role="status" className="mt-3 rounded-lg bg-status-success-surface p-3 text-sm text-brand-strong">{deleteMessage}</p>}{deletePreview && <div className="mt-4 rounded-xl border border-border p-4 text-sm"><p><strong>{fmtNumber(deletePreview.routes)} corridas</strong> em {fmtNumber(deletePreview.rows)} linhas, {fmtNumber(deletePreview.couriers)} entregadores e {fmtNumber(deletePreview.imports)} importações no intervalo.</p>{deletePreview.legacyImports > 0 ? <p role="alert" className="mt-2 text-status-warning">Exclusão bloqueada: {fmtNumber(deletePreview.legacyImports)} importação(ões) antiga(s) ainda não guardam datas por corrida. Selecione os arquivos originais abaixo e use “Recuperar datas sem somar”.</p> : deletePreview.rows > 0 ? <><p className="mt-2 text-muted-foreground">Para confirmar, digite <strong>EXCLUIR</strong>. A ação altera o acumulado de corridas e fica registrada no histórico.</p><div className="mt-3 flex flex-wrap gap-2"><input aria-label="Digite EXCLUIR para confirmar" value={deleteConfirmation} onChange={(event) => setDeleteConfirmation(event.target.value)} className="h-11 rounded-lg border border-border bg-background px-3 text-sm"/><button type="button" disabled={deleteBusy || deleteConfirmation !== "EXCLUIR"} onClick={() => void deletePeriod()} className="h-11 rounded-lg bg-status-danger-surface px-4 text-sm font-bold text-status-danger disabled:opacity-50">Excluir intervalo</button></div></> : <p className="mt-2 text-muted-foreground">Não há corridas para excluir nesse período.</p>}</div>}</section><div className="grid gap-4 xl:grid-cols-[minmax(0,1.25fr)_minmax(280px,.75fr)]"><section className="portal-panel p-5 sm:p-6"><div className="flex items-start gap-3"><div className="flex size-10 items-center justify-center rounded-xl bg-brand-soft text-brand-strong"><CloudUpload size={19}/></div><div><h2 className="text-base font-bold">Importar Performance</h2><p className="mt-1 text-sm text-muted-foreground">Adiciona as corridas desta importação ao acumulado existente.</p></div></div>
-    <label className="mt-6 flex min-h-40 cursor-pointer flex-col items-center justify-center rounded-xl border border-dashed border-[#c7d5e6] bg-[#f8fbff] px-4 py-6 text-center transition hover:border-[#2b6cbb] hover:bg-[#f5f9fe]"><input className="sr-only" type="file" accept=".csv,.xlsx,.xls" onChange={(event) => void chooseFile(event)}/><div className="flex size-10 items-center justify-center rounded-xl bg-white text-[#245b9b] shadow-sm">{busy && !preview ? <LoaderCircle size={19} className="animate-spin"/> : <Download size={19}/>}</div><span className="mt-3 text-sm font-bold">Selecione um arquivo para conferir</span><span className="mt-1 text-xs text-[#697f94]">CSV, .xlsx ou .xls · até 25 MB e 100 mil linhas · confira antes de importar</span></label>
-    {error && <p role="alert" className="mt-4 rounded-xl bg-status-danger-surface px-3.5 py-3 text-xs text-status-danger">{error}</p>}{message && <p role="status" className="mt-4 rounded-xl bg-status-success-surface px-3.5 py-3 text-xs text-brand-strong">{message}</p>}
-    {preview && <div className="mt-5 rounded-xl border border-[#e5ebf4] bg-white p-4"><div className="flex items-center justify-between gap-3"><div className="min-w-0"><div className="truncate text-sm font-bold">{preview.fileName}</div><div className="mt-1 text-xs text-muted-foreground">SHA-256 · {preview.fileHash.slice(0, 18)}…</div></div><span className="rounded-full bg-brand-soft px-2.5 py-1 text-xs font-bold text-brand-strong">Pronto para importar</span></div>{preview.dataCoverage && <div className="mt-4 flex flex-col gap-1 rounded-xl bg-[#f1f6fd] px-3.5 py-3 sm:flex-row sm:items-center sm:justify-between"><div><div className="text-xs font-semibold text-muted-foreground">Datas encontradas na planilha (coluna A)</div><div className="mt-1 text-sm font-bold tabular-nums text-heading">{fmtDateRange(preview.dataCoverage.firstDate, preview.dataCoverage.lastDate)}</div></div><div className="text-xs text-muted-foreground">{fmtNumber(preview.dataCoverage.cities.length)} cidades · {fmtNumber(preview.dataCoverage.rowCount)} linhas válidas</div></div>}<div className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">{Object.entries(preview.metrics).slice(0, 4).map(([label, value]) => <div key={label} className="rounded-lg bg-surface-subtle px-3 py-2"><div className="text-xs text-[#697f94]">{label.replace(/[A-Z]/g, (letter) => ` ${letter.toLowerCase()}`)}</div><div className="mt-1 text-sm font-bold">{fmtNumber(value)}</div></div>)}</div><section aria-labelledby="performance-sample-title" className="mt-4 overflow-hidden rounded-lg border border-border-subtle"><div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5"><h3 id="performance-sample-title" className="text-sm font-bold text-heading">Conferência das linhas interpretadas</h3><span className="text-xs text-muted-foreground">Mostrando {fmtNumber(Math.min(5, preview.rows.length))} de {fmtNumber(preview.rows.length)} linhas válidas</span></div><div className="overflow-x-auto"><table className="min-w-[620px] w-full text-left text-xs"><thead className="bg-surface-subtle font-semibold text-muted-foreground"><tr><th scope="col" className="px-3 py-2">Entregador</th><th scope="col" className="px-3 py-2">UUID</th><th scope="col" className="px-3 py-2">Praça</th><th scope="col" className="px-3 py-2 text-right">Corridas</th></tr></thead><tbody className="divide-y divide-border-subtle">{preview.rows.slice(0, 5).map((row, index) => <tr key={`${row.uuid}-${index}`}><td className="max-w-40 truncate px-3 py-2 font-semibold text-ink-strong" title={row.name}>{row.name || "Nome não informado"}</td><td className="max-w-52 break-all px-3 py-2 text-muted-foreground">{row.uuid}</td><td className="max-w-36 truncate px-3 py-2 text-ink-mid" title={row.region}>{row.region || "Praça não informada"}</td><td className="px-3 py-2 text-right font-bold tabular-nums text-heading">{fmtNumber(row.routes)}</td></tr>)}</tbody></table></div></section>{preview.warnings.length > 0 && <div className="mt-4 space-y-1.5 rounded-lg bg-status-warning-surface p-3 text-xs leading-4 text-[#8a6532]">{preview.warnings.map((warning) => <div key={warning} className="flex gap-2"><CircleAlert size={13} className="mt-0.5 shrink-0"/>{warning}</div>)}</div>}{duplicate && <div className="mt-4 rounded-lg border border-[#f1d9ae] bg-status-warning-surface p-3 text-sm leading-5 text-status-warning">Este arquivo já foi importado antes. Somar novamente pode duplicar corridas. Você pode atualizar somente o intervalo histórico, sem alterar o acumulado.</div>}{busy && <div className="route-meter mt-4" role="progressbar" aria-label="Progresso da importação de Performance" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}><div className="route-meter-fill" style={{transform:`scaleX(${progress / 100})`}}/></div>}<div className="mt-4 flex flex-wrap items-center justify-end gap-2"><button onClick={() => { if (batchId) void callAdminApi("import-cancel", { batchId }).catch(() => undefined); setBatchId(""); setPreview(null); setDuplicate(false); }} disabled={busy} className="h-11 rounded-lg px-3 text-sm font-semibold text-muted-foreground hover:bg-[#f6f8f7]">Cancelar</button>{preview.dataCoverage && <button onClick={() => void updateCoverageOnly()} disabled={busy} className="inline-flex h-11 items-center gap-2 rounded-lg border border-[#c7d5e6] bg-white px-4 text-sm font-bold text-brand-strong hover:bg-[#f5f9fe] disabled:opacity-55">{busy ? <LoaderCircle size={14} className="animate-spin"/> : <CalendarDays size={14}/>} Recuperar datas sem somar</button>}<button onClick={() => void importFile(duplicate)} disabled={busy} className="inline-flex h-11 items-center gap-2 rounded-lg bg-primary px-4 text-sm font-bold text-white hover:bg-primary-hover disabled:opacity-55">{busy ? <LoaderCircle size={14} className="animate-spin"/> : <Check size={14}/>} {duplicate ? "Somar corridas novamente" : "Adicionar ao acumulado"}</button></div></div>}
+    <label className={`mt-6 flex min-h-40 flex-col items-center justify-center rounded-xl border border-dashed border-[#c7d5e6] bg-[#f8fbff] px-4 py-6 text-center transition ${busy ? "cursor-wait opacity-75" : "cursor-pointer hover:border-[#2b6cbb] hover:bg-[#f5f9fe]"}`}><input className="sr-only" type="file" accept=".csv,.xlsx,.xls" multiple disabled={busy} onChange={(event) => void chooseFiles(event)}/><div className="flex size-10 items-center justify-center rounded-xl bg-white text-[#245b9b] shadow-sm">{busy && previews.length === 0 ? <LoaderCircle size={19} className="animate-spin"/> : <Download size={19}/>}</div><span className="mt-3 text-sm font-bold">Selecione várias planilhas para conferir</span><span className="mt-1 text-xs text-[#697f94]">CSV, .xlsx ou .xls · até 25 MB por arquivo e 250 MB por seleção</span></label>
+    {preparingFile && <p role="status" className="mt-4 rounded-xl bg-brand-soft px-3.5 py-3 text-xs text-brand-strong"><LoaderCircle size={14} className="mr-2 inline animate-spin"/>{preparingFile}</p>}{error && <p role="alert" className="mt-4 rounded-xl bg-status-danger-surface px-3.5 py-3 text-xs text-status-danger">{error}</p>}{message && <p role="status" className="mt-4 rounded-xl bg-status-success-surface px-3.5 py-3 text-xs text-brand-strong">{message}</p>}
+    {previews.length > 0 && <div className="mt-5 rounded-xl border border-[#e5ebf4] bg-white p-4">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div><h3 className="text-sm font-bold text-heading">{previews.length === 1 ? "1 planilha pronta para importar" : `${fmtNumber(previews.length)} planilhas prontas para importar`}</h3><p className="mt-1 text-xs text-muted-foreground">Os arquivos serão somados um por vez, e cada um ficará registrado separadamente no histórico.</p></div>
+        <span className="rounded-full bg-brand-soft px-2.5 py-1 text-xs font-bold text-brand-strong">{duplicate ? "Confirmação necessária" : busy ? "Importando" : "Pronto para importar"}</span>
+      </div>
+      <dl className="mt-4 grid grid-cols-2 gap-2 sm:grid-cols-4">
+        {[["Planilhas", previews.length], ["Entregadores por arquivo", totalImportRows], ["Corridas somadas", totalRoutes], ["Linhas com data", totalDataRows]].map(([label, value]) => <div key={label} className="rounded-lg bg-surface-subtle px-3 py-2"><dt className="text-xs text-[#697f94]">{label}</dt><dd className="mt-1 text-sm font-bold tabular-nums">{fmtNumber(Number(value))}</dd></div>)}
+      </dl>
+      <ul className="mt-4 divide-y divide-border-subtle rounded-lg border border-border-subtle">
+        {previews.map((item, index) => <li key={`${item.fileHash}-${index}`} className="flex flex-col gap-1.5 px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between">
+          <div className="min-w-0"><div className="truncate text-sm font-semibold text-ink-strong" title={item.fileName}>{item.fileName}</div><div className="mt-0.5 text-xs text-muted-foreground">{fmtNumber(item.rows.length)} entregadores · {item.dataCoverage ? fmtDateRange(item.dataCoverage.firstDate, item.dataCoverage.lastDate) : "sem período reconhecido"} · SHA-256 {item.fileHash.slice(0, 10)}…</div></div>
+          <span className={`shrink-0 text-xs font-semibold ${index < activeFileIndex ? "text-status-success" : duplicate && index === activeFileIndex ? "text-status-warning" : "text-muted-foreground"}`}>{index < activeFileIndex ? "Importada" : duplicate && index === activeFileIndex ? "Confirme para somar" : busy && index === activeFileIndex ? "Em andamento" : "Na fila"}</span>
+        </li>)}
+      </ul>
+      <section aria-labelledby="performance-sample-title" className="mt-4 overflow-hidden rounded-lg border border-border-subtle">
+        <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2.5"><h3 id="performance-sample-title" className="text-sm font-bold text-heading">Conferência das linhas interpretadas</h3><span className="text-xs text-muted-foreground">Mostrando {fmtNumber(sampleRows.length)} de {fmtNumber(totalImportRows)} linhas válidas</span></div>
+        <div className="overflow-x-auto"><table className="min-w-[720px] w-full text-left text-xs"><thead className="bg-surface-subtle font-semibold text-muted-foreground"><tr><th scope="col" className="px-3 py-2">Arquivo</th><th scope="col" className="px-3 py-2">Entregador</th><th scope="col" className="px-3 py-2">UUID</th><th scope="col" className="px-3 py-2">Praça</th><th scope="col" className="px-3 py-2 text-right">Corridas</th></tr></thead><tbody className="divide-y divide-border-subtle">{sampleRows.map(({ fileName, row, index }) => <tr key={`${fileName}-${row.uuid}-${index}`}><td className="max-w-36 truncate px-3 py-2 text-muted-foreground" title={fileName}>{fileName}</td><td className="max-w-40 truncate px-3 py-2 font-semibold text-ink-strong" title={row.name}>{row.name || "Nome não informado"}</td><td className="max-w-52 break-all px-3 py-2 text-muted-foreground">{row.uuid}</td><td className="max-w-36 truncate px-3 py-2 text-ink-mid" title={row.region}>{row.region || "Praça não informada"}</td><td className="px-3 py-2 text-right font-bold tabular-nums text-heading">{fmtNumber(row.routes)}</td></tr>)}</tbody></table></div>
+      </section>
+      {previews.some((item) => item.warnings.length > 0) && <div className="mt-4 space-y-1.5 rounded-lg bg-status-warning-surface p-3 text-xs leading-4 text-[#8a6532]">{previews.flatMap((item) => item.warnings.map((warning) => `${item.fileName}: ${warning}`)).map((warning) => <div key={warning} className="flex gap-2"><CircleAlert size={13} className="mt-0.5 shrink-0"/>{warning}</div>)}</div>}
+      {duplicate && <div className="mt-4 rounded-lg border border-[#f1d9ae] bg-status-warning-surface p-3 text-sm leading-5 text-status-warning">O arquivo <strong>{preview?.fileName}</strong> já foi importado antes. Somá-lo novamente pode duplicar corridas. Confirme para continuar a fila ou cancele os arquivos restantes.</div>}
+      {busy && <div className="mt-4"><div className="mb-1 flex justify-between text-xs text-muted-foreground"><span>Importando {preview?.fileName ? `${activeFileIndex + 1} de ${previews.length} · ${preview.fileName}` : "arquivos"}</span><span>{progress}%</span></div><div className="route-meter" role="progressbar" aria-label="Progresso da importação das planilhas" aria-valuenow={progress} aria-valuemin={0} aria-valuemax={100}><div className="route-meter-fill" style={{ transform: `scaleX(${progress / 100})` }}/></div></div>}
+      <div className="mt-4 flex flex-wrap items-center justify-end gap-2">
+        <button type="button" onClick={() => { if (batchId) void callAdminApi("import-cancel", { batchId }).catch(() => undefined); const completed = activeFileIndex; setBatchId(""); setPreviews([]); setActiveFileIndex(0); setDuplicate(false); setProgress(0); setError(""); setMessage(completed > 0 ? `${fmtNumber(completed)} arquivo(s) já importado(s); os demais foram cancelados.` : "Seleção cancelada."); }} disabled={busy} className="h-11 rounded-lg px-3 text-sm font-semibold text-muted-foreground hover:bg-[#f6f8f7]">Cancelar seleção</button>
+        {previews.some((item) => item.dataCoverage) && <button onClick={() => void updateCoverageOnly()} disabled={busy} className="inline-flex h-11 items-center gap-2 rounded-lg border border-[#c7d5e6] bg-white px-4 text-sm font-bold text-brand-strong hover:bg-[#f5f9fe] disabled:opacity-55">{busy ? <LoaderCircle size={14} className="animate-spin"/> : <CalendarDays size={14}/>} Recuperar datas sem somar</button>}
+        <button onClick={() => void importFiles(duplicate ? activeFileIndex : null)} disabled={busy} className="inline-flex h-11 items-center gap-2 rounded-lg bg-primary px-4 text-sm font-bold text-white hover:bg-primary-hover disabled:opacity-55">{busy ? <LoaderCircle size={14} className="animate-spin"/> : <Check size={14}/>} {duplicate ? "Somar arquivo e continuar" : `Importar ${fmtNumber(previews.length)} planilha(s)`}</button>
+      </div>
+    </div>}
   </section><div className="space-y-4"><section className="rounded-xl border border-border bg-white p-5"><h3 className="text-sm font-bold">Mapeamento automático</h3><div className="mt-4 space-y-3 text-sm text-muted-foreground">{[["Data do período", "A · Data do registro"], ["UUID", "F · Identificador"], ["Entregador", "G · Nome"], ["Praça", "H · Região"], ["Corridas", "R · Pedidos aceitos e concluídos"]].map(([a,b])=><div key={a} className="flex justify-between gap-3 border-b border-[#edf1f6] pb-2.5 last:border-0 last:pb-0"><span>{a}</span><span className="text-right font-semibold text-ink-strong">{b}</span></div>)}</div></section><section className="rounded-xl bg-brand-soft p-5"><div className="flex items-center gap-2 text-sm font-bold text-[#266a55]"><ShieldCheck size={15}/>Importação protegida</div><p className="mt-2 text-xs leading-[18px] text-muted-foreground">Cada UUID é somado dentro do arquivo e depois acrescido ao histórico. Reimportações intencionais somam novamente.</p>{lastSame && <div className="mt-3 border-t border-[#dce8f6] pt-3 text-xs text-muted-foreground">Último arquivo: <span className="font-semibold">{lastSame.file_name}</span></div>}</section></div></div></div>;
 }
 
